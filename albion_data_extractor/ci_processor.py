@@ -2,7 +2,7 @@
 """
 CI/CD processor for downloading and extracting AODP market history.
 Runs headless without GUI, suitable for GitHub Actions.
-Processes as many files as possible within a 5.5 hour time window.
+Processes as many files as possible within a 4 hour time window.
 """
 
 import os
@@ -57,7 +57,7 @@ SERVERS = {
 # Use relative paths from project root
 PROJECT_ROOT = Path(__file__).parent.parent
 DEFAULT_DATA_ROOT = os.getenv('ALBION_DATA_ROOT', 'albion_data_dumps')
-DEFAULT_MAX_RUNTIME_SECONDS = int(os.getenv('ALBION_MAX_RUNTIME_SECONDS', '19800'))
+DEFAULT_MAX_RUNTIME_SECONDS = int(os.getenv('ALBION_MAX_RUNTIME_SECONDS', '14400'))
 DEFAULT_RUNTIME_BUFFER_SECONDS = int(os.getenv('ALBION_RUNTIME_BUFFER_SECONDS', '0'))
 DEFAULT_DOWNLOAD_RETRIES = int(os.getenv('ALBION_DOWNLOAD_RETRIES', '5'))
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv('ALBION_DOWNLOAD_TIMEOUT_SECONDS', '120'))
@@ -116,7 +116,7 @@ def get_run_start_time() -> float:
 
 
 def get_max_runtime_seconds() -> int:
-    """Read the total runtime budget from the environment; default is 5.5 hours."""
+    """Read the total runtime budget from the environment; default is 4 hours."""
     try:
         max_runtime = int(os.getenv('ALBION_MAX_RUNTIME_SECONDS', str(DEFAULT_MAX_RUNTIME_SECONDS)))
     except ValueError:
