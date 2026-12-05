@@ -18,7 +18,7 @@ concurrency:
 jobs:
   market-history-all:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -54,8 +54,8 @@ jobs:
           ALBION_RESET_PROCESSED: ${{ inputs.reset_processed && '1' || '0' }}
           ALBION_TARGET_SERVER: ${{ matrix.server }}
           ALBION_DATA_ROOT: albion_data_dumps
-          ALBION_MAX_RUNTIME_SECONDS: '1500'
-          ALBION_RUNTIME_BUFFER_SECONDS: '300'
+          ALBION_MAX_RUNTIME_SECONDS: '14400'
+          ALBION_RUNTIME_BUFFER_SECONDS: '600'
           ALBION_MAX_WORKERS: '1'
           ALBION_MAX_FILES_PER_RUN: '1'
           ALBION_DOWNLOAD_RETRIES: '5'
