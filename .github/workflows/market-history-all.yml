@@ -13,12 +13,12 @@ on:
 
 concurrency:
   group: albion-market-history-all
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   market-history-all:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -52,7 +52,6 @@ jobs:
       - name: Process ${{ matrix.server }} server
         env:
           ALBION_RESET_PROCESSED: ${{ inputs.reset_processed && '1' || '0' }}
-          ALBION_JOB_STARTED_AT: ${{ github.run_started_at }}
           ALBION_TARGET_SERVER: ${{ matrix.server }}
           ALBION_DATA_ROOT: albion_data_dumps
           ALBION_MAX_RUNTIME_SECONDS: '1500'
@@ -67,6 +66,10 @@ jobs:
           git fetch origin main --prune --no-tags --force
           git merge --ff-only origin/main
           python albion_data_extractor/ci_processor.py
+          rm -rf albion_data_dumps/${{ matrix.server }}/raw albion_data_dumps/${{ matrix.server }}/extracted
+
+      - name: Push ${{ matrix.server }} market history
+        run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add --all -- albion_data_dumps/${{ matrix.server }}/formatted
@@ -74,9 +77,22 @@ jobs:
             echo "No ${{ matrix.server }} market history changes to push"
           else
             git commit -m "chore: update ${{ matrix.server }} market history data"
-            git push origin HEAD:${GITHUB_REF_NAME}
+            for attempt in 1 2 3; do
+              if git push origin HEAD:${GITHUB_REF_NAME}; then
+                echo "Pushed ${{ matrix.server }} market history on attempt $attempt"
+                exit 0
+              fi
+
+              if [ "$attempt" -eq 3 ]; then
+                echo "Failed to push ${{ matrix.server }} market history after 3 attempts"
+                exit 1
+              fi
+
+              echo "Push conflict; rebasing ${{ matrix.server }} update and retrying"
+              git fetch origin "${GITHUB_REF_NAME}"
+              git rebase "origin/${GITHUB_REF_NAME}"
+            done
           fi
-          rm -rf albion_data_dumps/${{ matrix.server }}/raw albion_data_dumps/${{ matrix.server }}/extracted
 
       - name: Summary
         run: |
