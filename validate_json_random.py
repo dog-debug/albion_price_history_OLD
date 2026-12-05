@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import random
 import re
+import subprocess
 import sys
+import os
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -102,6 +104,132 @@ def attempt_json_repair(content: str) -> tuple[str, bool, list[str]]:
     return repair_json_string(content)
 
 
+def list_git_json_entries(root: Path, ref: str = "HEAD") -> list[tuple[str, str]]:
+    """Return JSON blob IDs and paths from a Git ref without checking out their blobs."""
+    result = subprocess.run(
+        [
+            "git",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            ref,
+            "--",
+            "albion_data_dumps",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    entries: list[tuple[str, str]] = []
+    for raw_entry in result.stdout.split(b"\0"):
+        if not raw_entry or b"\t" not in raw_entry:
+            continue
+        metadata, raw_path = raw_entry.split(b"\t", 1)
+        fields = metadata.split()
+        if len(fields) != 3 or fields[1] != b"blob":
+            continue
+        path = raw_path.decode("utf-8", errors="surrogateescape")
+        if path.endswith(".json"):
+            entries.append((fields[2].decode("ascii"), path))
+    return entries
+
+
+def get_changed_json_paths(root: Path, base_ref: str, head_ref: str) -> set[str]:
+    """Return JSON paths changed between two Git refs."""
+    result = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            base_ref,
+            head_ref,
+            "--",
+            "albion_data_dumps",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return {
+        raw_path.decode("utf-8", errors="surrogateescape")
+        for raw_path in result.stdout.split(b"\0")
+        if raw_path.endswith(b".json")
+    }
+
+
+def iter_git_blobs(root: Path, entries: list[tuple[str, str]]):
+    """Yield Git JSON blobs in batches without materializing the files."""
+    if not entries:
+        return
+
+    process = subprocess.Popen(
+        ["git", "cat-file", "--batch"],
+        cwd=root,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    assert process.stdin is not None
+    assert process.stdout is not None
+    try:
+        for object_id, path in entries:
+            process.stdin.write(object_id.encode("ascii") + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline().decode("utf-8", errors="replace").split()
+            if len(header) != 3 or header[1] != "blob":
+                raise RuntimeError(f"Could not read Git blob for {path}: {' '.join(header)}")
+            size = int(header[2])
+            content = process.stdout.read(size)
+            process.stdout.read(1)
+            yield path, content.decode("utf-8")
+    finally:
+        process.stdin.close()
+        if process.poll() is None:
+            process.wait()
+        if process.returncode:
+            raise RuntimeError(f"git cat-file failed with exit code {process.returncode}")
+
+
+def validate_git_files(
+    root: Path,
+    sample_size: int = 1000,
+    base_ref: str | None = None,
+    head_ref: str = "HEAD",
+) -> int:
+    """Validate a sample of JSON blobs, or only blobs changed in a pull request."""
+    entries = list_git_json_entries(root, head_ref)
+    changed_paths = None
+    if base_ref:
+        changed_paths = get_changed_json_paths(root, base_ref, head_ref)
+        entries = [entry for entry in entries if entry[1] in changed_paths]
+    elif sample_size > 0 and len(entries) > sample_size:
+        run_id = os.getenv("GITHUB_RUN_ID", "local")
+        entries = random.Random(run_id).sample(entries, sample_size)
+
+    valid_count = 0
+    invalid_paths: list[str] = []
+    for path, content in iter_git_blobs(root, entries):
+        is_valid, errors = validate_json_content(content)
+        if is_valid:
+            valid_count += 1
+            continue
+
+        invalid_paths.append(path)
+        print(f"[ERROR] {path}")
+        for error in errors[:5]:
+            print(f"  - {error}")
+
+    total_files = len(entries)
+    mode = "changed" if changed_paths is not None else "sampled"
+    print(
+        f"[SUMMARY] Valid: {valid_count}/{total_files}; "
+        f"Invalid: {len(invalid_paths)}; Mode: {mode}"
+    )
+    return 1 if invalid_paths else 0
+
+
 def validate_local_files(root: Path, fix_invalid: bool = False) -> int:
     """Validate every JSON file under the repo's formatted output directories."""
     files = find_local_json_files(root)
@@ -165,6 +293,29 @@ def main() -> int:
 
     all_mode = "--all" in sys.argv
     fix_mode = "--fix" in sys.argv
+    git_sample_index = sys.argv.index("--git-sample") if "--git-sample" in sys.argv else None
+    git_changed_index = sys.argv.index("--git-changed-from") if "--git-changed-from" in sys.argv else None
+
+    if git_sample_index is not None or git_changed_index is not None:
+        root_path = Path(user_input).resolve()
+        try:
+            if git_changed_index is not None:
+                if git_changed_index + 2 >= len(sys.argv):
+                    print("[ERROR] --git-changed-from requires base and head Git refs")
+                    return 1
+                return validate_git_files(
+                    root_path,
+                    base_ref=sys.argv[git_changed_index + 1],
+                    head_ref=sys.argv[git_changed_index + 2],
+                )
+
+            if git_sample_index + 1 >= len(sys.argv):
+                print("[ERROR] --git-sample requires a sample size")
+                return 1
+            return validate_git_files(root_path, sample_size=int(sys.argv[git_sample_index + 1]))
+        except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as exc:
+            print(f"[ERROR] Git validation failed: {exc}")
+            return 1
 
     if user_input.startswith(".") or user_input.startswith("/") or user_input.startswith("\\") or ":\\" in user_input or "albion_data_dumps" in user_input or user_input == ".":
         root_path = Path(user_input)
