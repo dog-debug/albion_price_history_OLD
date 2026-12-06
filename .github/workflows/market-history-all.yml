@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         server: [europe, east, west]
 
@@ -57,7 +57,7 @@ jobs:
           ALBION_MAX_RUNTIME_SECONDS: '14400'
           ALBION_RUNTIME_BUFFER_SECONDS: '600'
           ALBION_MAX_WORKERS: '1'
-          ALBION_MAX_FILES_PER_RUN: '1'
+          ALBION_MAX_FILES_PER_RUN: '5'
           ALBION_DOWNLOAD_RETRIES: '5'
           ALBION_DOWNLOAD_TIMEOUT_SECONDS: '120'
           ALBION_MAX_JSON_FILE_BYTES: '99000000'
@@ -99,6 +99,6 @@ jobs:
           echo "### Market History Update" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Mode:** all servers" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Files per server:** 1" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Files per server:** 5" >> "$GITHUB_STEP_SUMMARY"
           echo "**Trigger:** scheduled and manual" >> "$GITHUB_STEP_SUMMARY"
           echo "**Timestamp:** $(date)" >> "$GITHUB_STEP_SUMMARY"
