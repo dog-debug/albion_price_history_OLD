@@ -568,62 +568,117 @@ def write_json_file(path: Path, records: List[Dict[str, Any]]) -> None:
     atomic_write_json(path, records)
 
 
-def write_item_records(item_id: str, price_records: List[Dict[str, Any]], paths: Dict[str, Path]) -> None:
-    """Append item records once and optionally split the item across 99 MB-sized JSON files."""
-    output_dir = paths['output']
+def get_item_output_paths(item_id: str, output_dir: Path) -> List[Path]:
+    """Return all split JSON files for one item in numeric sequence."""
     split_pattern = re.compile(r'^' + re.escape(item_id) + r'(?:_(\d+))?\.json$')
-    split_paths = sorted(
+    return sorted(
         (path for path in output_dir.glob('*.json') if split_pattern.match(path.name)),
         key=lambda path: int(split_pattern.match(path.name).group(1) or '1'),
     )
 
-    final_records: List[Dict[str, Any]] = []
+
+def append_json_records(
+    output_dir: Path,
+    item_id: str,
+    records: List[Dict[str, Any]],
+    existing_record_count: int,
+    max_bytes: int | None,
+) -> None:
+    """Append records to JSON arrays without rewriting complete existing files."""
+    if not records:
+        return
+
+    item_paths = get_item_output_paths(item_id, output_dir)
+    split_index = len(item_paths) if item_paths else 1
+    output_path = item_paths[-1] if item_paths else output_dir / f'{item_id}.json'
+    file_has_records = existing_record_count > 0
+    handle = None
+
+    def open_target():
+        nonlocal handle, file_has_records
+        if output_path.exists():
+            handle = open(output_path, 'r+b')
+            handle.seek(0, os.SEEK_END)
+            position = handle.tell()
+            while position > 0:
+                position -= 1
+                handle.seek(position)
+                byte = handle.read(1)
+                if not byte.isspace():
+                    if byte != b']':
+                        raise ValueError(f'Invalid JSON array ending in {output_path}')
+                    handle.seek(position)
+                    handle.truncate()
+                    break
+            else:
+                raise ValueError(f'Invalid empty JSON file: {output_path}')
+        else:
+            handle = open(output_path, 'wb')
+            handle.write(b'[\n')
+            file_has_records = False
+
+    try:
+        open_target()
+        for record in records:
+            if handle is None:
+                open_target()
+            encoded = json.dumps(record, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            if file_has_records:
+                handle.write(b',\n')
+            handle.write(encoded)
+            file_has_records = True
+
+            if max_bytes is not None and handle.tell() >= max_bytes:
+                handle.write(b'\n]\n')
+                handle.close()
+                handle = None
+                split_index += 1
+                output_path = output_dir / f'{item_id}_{split_index}.json'
+                file_has_records = False
+                if output_path.exists():
+                    output_path.unlink()
+        if handle is not None:
+            handle.write(b'\n]\n')
+    finally:
+        if handle is not None and not handle.closed:
+            handle.close()
+
+
+def write_item_records(item_id: str, price_records: List[Dict[str, Any]], paths: Dict[str, Path]) -> None:
+    """Append item records once, splitting after a file crosses the configured limit."""
+    output_dir = paths['output']
+    split_paths = get_item_output_paths(item_id, output_dir)
     seen_keys = set()
     for split_path in split_paths:
-        for record in load_json_file(split_path):
+        records_in_path = load_json_file(split_path)
+        if not records_in_path and split_path.name != f'{item_id}.json':
+            split_path.unlink()
+            continue
+        for record in records_in_path:
             if not isinstance(record, dict):
                 continue
             key = (record.get('timestamp'), record.get('city'), record.get('quality'))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                final_records.append(record)
+            seen_keys.add(key)
 
+    split_paths = get_item_output_paths(item_id, output_dir)
+    existing_record_count = len(load_json_file(split_paths[-1])) if split_paths else 0
+
+    new_records: List[Dict[str, Any]] = []
     for record in price_records:
         if not isinstance(record, dict):
             continue
         key = (record.get('timestamp'), record.get('city'), record.get('quality'))
         if key not in seen_keys:
             seen_keys.add(key)
-            final_records.append(record)
+            new_records.append(record)
 
-    max_bytes = get_max_json_file_bytes()
-    chunks: List[List[Dict[str, Any]]] = []
-    if max_bytes is None:
-        chunks = [final_records]
-    else:
-        current_chunk: List[Dict[str, Any]] = []
-        for record in final_records:
-            candidate = current_chunk + [record]
-            if current_chunk and len(dump_json_bytes(candidate)) > max_bytes:
-                chunks.append(current_chunk)
-                current_chunk = [record]
-            else:
-                current_chunk = candidate
-        if current_chunk:
-            chunks.append(current_chunk)
-    if not chunks:
-        chunks = [[]]
-
-    base_output = output_dir / f'{item_id}.json'
-    for index, chunk in enumerate(chunks, start=1):
-        output_path = base_output if index == 1 else output_dir / f'{item_id}_{index}.json'
-        atomic_write_json(output_path, chunk)
-
-    for split_path in split_paths:
-        split_match = split_pattern.match(split_path.name)
-        split_index = int(split_match.group(1) or '1')
-        if split_index > len(chunks):
-            split_path.unlink(missing_ok=True)
+    append_json_records(
+        output_dir,
+        item_id,
+        new_records,
+        existing_record_count,
+        get_max_json_file_bytes(),
+    )
 
 
 def snapshot_item_output(output_path: Path) -> Path | None:
@@ -649,7 +704,19 @@ def flush_item_batches(
     deadline_time: float,
 ) -> bool:
     """Write a bounded batch of item records and roll it back if the deadline interrupts."""
-    rollbacks: Dict[str, Path | None] = {}
+    rollbacks: Dict[str, Dict[Path, Path | None]] = {}
+
+    def restore_item(item_id: str, snapshots: Dict[Path, Path | None]) -> None:
+        for output_path, rollback_path in snapshots.items():
+            restore_item_output(output_path, rollback_path)
+        original_paths = set(snapshots)
+        for output_path in get_item_output_paths(item_id, paths['output']):
+            if output_path not in original_paths:
+                output_path.unlink(missing_ok=True)
+
+    def restore_all() -> None:
+        for written_item_id, snapshots in rollbacks.items():
+            restore_item(written_item_id, snapshots)
 
     for item_idx, (item_id, price_records) in enumerate(file_items.items()):
         if item_idx % 1000 == 0 and item_idx > 0:
@@ -657,32 +724,37 @@ def flush_item_batches(
 
         if should_stop_for_deadline(deadline_time, reserve_seconds=0):
             print(f"[INFO] Deadline reached while writing {item_id}; discarding this item batch.")
-            for written_item_id, rollback_path in rollbacks.items():
-                restore_item_output(paths['output'] / f'{written_item_id}.json', rollback_path)
+            restore_all()
             return False
 
-        output_path = paths['output'] / f'{item_id}.json'
-        rollback_path = snapshot_item_output(output_path)
-        rollbacks[item_id] = rollback_path
+        snapshots = {
+            output_path: snapshot_item_output(output_path)
+            for output_path in get_item_output_paths(item_id, paths['output'])
+        }
+        base_output = paths['output'] / f'{item_id}.json'
+        snapshots.setdefault(base_output, None)
+        rollbacks[item_id] = snapshots
 
         if should_stop_for_deadline(deadline_time, reserve_seconds=0):
             print(f"[INFO] Deadline reached while preparing {item_id}; discarding this item batch.")
-            restore_item_output(output_path, rollback_path)
+            restore_item(item_id, snapshots)
             rollbacks.pop(item_id, None)
-            for written_item_id, written_rollback_path in rollbacks.items():
-                restore_item_output(paths['output'] / f'{written_item_id}.json', written_rollback_path)
+            restore_all()
             return False
 
         try:
             write_item_records(item_id, price_records, paths)
         except Exception as exc:
             print(f"[ERROR] Failed to write {item_id}: {exc}")
-            restore_item_output(output_path, rollback_path)
+            restore_item(item_id, snapshots)
             rollbacks.pop(item_id, None)
+            restore_all()
+            return False
 
-    for rollback_path in rollbacks.values():
-        if rollback_path is not None:
-            rollback_path.unlink(missing_ok=True)
+    for snapshots in rollbacks.values():
+        for rollback_path in snapshots.values():
+            if rollback_path is not None:
+                rollback_path.unlink(missing_ok=True)
 
     print(f"[DEBUG] Wrote item batch ({len(file_items):,} items)")
     return True
@@ -772,8 +844,6 @@ def process_market_history_files(server_name: str, deadline_time: float) -> int:
             print(f"\n[PROCESS] Processing {sql_file.name} for {server_name}...")
             file_items: Dict[str, List[Dict]] = defaultdict(list)
             record_count = 0
-            record_batch_limit = 250000
-            pending_item_writes = 0
             item_count_written = 0
 
             for rec in iter_sql_records(sql_file):
@@ -786,18 +856,9 @@ def process_market_history_files(server_name: str, deadline_time: float) -> int:
                             print(f"[INFO] Deadline reached while reading {sql_file.name}; leaving current SQL file unmarked as processed.")
                             return processed_count
                         file_items[item_id].append(transformed)
-                        pending_item_writes += 1
 
                 if record_count % 500000 == 0:
                     print(f"[DEBUG] Processed {record_count:,} records...")
-
-                if pending_item_writes >= record_batch_limit:
-                    print(f"[DEBUG] Flushing {len(file_items):,} item buckets after {record_count:,} records...")
-                    if not flush_item_batches(file_items, paths, deadline_time):
-                        return processed_count
-                    item_count_written += len(file_items)
-                    file_items.clear()
-                    pending_item_writes = 0
 
             if record_count == 0:
                 print(f"[WARN] No records found in {sql_file.name}")
