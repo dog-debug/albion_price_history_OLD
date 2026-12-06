@@ -85,7 +85,7 @@ This opens an interactive GUI where you can:
 
 ### CI/CD Processing
 
-The project uses a matrix GitHub Actions workflow that runs every **6 hours** (`0 */6 * * *`) and also supports manual triggering from the Actions tab. Each scheduled run processes **Europe → East → West** with one bounded matrix job per server, and each server processes **1 file per execution**.
+The project uses a matrix GitHub Actions workflow that runs only when manually triggered from the Actions tab. Each run processes **Europe, East, and West in parallel**, with one bounded matrix job per server. Each server processes up to **5 archive files per execution**.
 
 The workflow does the following for each server:
 1. Uses its own isolated `albion_data_dumps/<server>/` folder
